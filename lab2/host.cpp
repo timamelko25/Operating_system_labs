@@ -11,25 +11,15 @@
 #include <ctime>
 #include <cstring>
 #include <cerrno>
+#include <memory>
 #include <unistd.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
 #include <semaphore.h>
 #include "message.h"
-
-#if defined(SHM)
-#include "conn_shm.h"
-#define ConnType ConnShm
-#elif defined(MQ)
-#include "conn_mq.h"
-#define ConnType ConnMq
-#elif defined(PIPE)
-#include "conn_pipe.h"
-#define ConnType ConnPipe
-#else
-#error "Define SHM, MQ or PIPE"
-#endif
+#include "connection.h"
+#include "connection_factory.h"
 
 int pipes[10][2][2] = {{{-1, -1}, {-1, -1}},
                        {{-1, -1}, {-1, -1}},
@@ -63,7 +53,7 @@ const int NUM_CLIENTS = 3;
 const int INACTIVITY_TIMEOUT = 60;
 
 std::vector<pid_t> client_pids;
-std::vector<ConnType*> connections;
+std::vector<Connection*> connections;
 std::vector<time_t> last_activity;
 std::vector<std::thread> threads;
 std::mutex clients_mutex;
@@ -77,11 +67,11 @@ std::mutex queue_mutex;
 
 volatile bool running = true;
 
-bool write_msg(ConnType *conn, const Message &msg) {
+bool write_msg(Connection *conn, const Message &msg) {
     return conn->Write(&msg, MSG_SIZE);
 }
 
-void receiver_thread(int id, ConnType *conn) {
+void receiver_thread(int id, Connection *conn) {
     log_message("Client " + std::to_string(id) + " joined");
     Message msg;
     
@@ -181,7 +171,11 @@ void inactivity_monitor() {
 }
 
 void run_client(int id) {
-    ConnType conn(id, false);
+    std::unique_ptr<Connection> conn(CreateConnection(id, false));
+    if (!conn) {
+        log_message("Client " + std::to_string(id) + " failed to create connection");
+        return;
+    }
     
     Message ready{};
     ready.timestamp = time(nullptr);
@@ -190,7 +184,7 @@ void run_client(int id) {
     strncpy(ready.text, "ready", sizeof(ready.text) - 1);
     ready.text[sizeof(ready.text) - 1] = '\0';
     
-    if (!write_msg(&conn, ready)) {
+    if (!write_msg(conn.get(), ready)) {
         log_message("Client " + std::to_string(id) + " failed to send ready signal");
     }
 
@@ -200,14 +194,14 @@ void run_client(int id) {
     listening.target_id = TARGET_SYSTEM;
     strncpy(listening.text, "listening", sizeof(listening.text) - 1);
     listening.text[sizeof(listening.text) - 1] = '\0';
-    if (!write_msg(&conn, listening)) {
+    if (!write_msg(conn.get(), listening)) {
         log_message("Client " + std::to_string(id) + " failed to send listening signal");
     }
  
     log_message("Client " + std::to_string(id) + " waiting for messages");
     
     Message m;
-    while (conn.Read(&m, MSG_SIZE)) {
+    while (conn->Read(&m, MSG_SIZE)) {
         std::string prefix;
         if (m.sender_id == -1) {
             prefix = (m.target_id == TARGET_BROADCAST) ? 
@@ -239,7 +233,7 @@ int main() {
     log_message("Chat server starting");
     
     for (int i = 0; i < NUM_CLIENTS; ++i) {
-#ifdef PIPE
+#if defined(PIPE)
         if (pipe(pipes[i][0]) != 0 || pipe(pipes[i][1]) != 0) {
             perror("pipe creation");
             return 1;
@@ -254,18 +248,22 @@ int main() {
         }
         
         if (pid == 0) {
-#ifdef PIPE
+#if defined(PIPE)
             close(pipes[i][0][1]);
             close(pipes[i][1][0]);
 #endif
             run_client(i);
             exit(0);
         } else {
-#ifdef PIPE
+#if defined(PIPE)
             close(pipes[i][0][0]);
             close(pipes[i][1][1]);
 #endif
-            ConnType *conn = new ConnType(i, true);
+            Connection *conn = CreateConnection(i, true);
+            if (!conn) {
+                log_message("Failed to create connection for client " + std::to_string(i));
+                return 1;
+            }
             client_pids.push_back(pid);
             connections.push_back(conn);
             last_activity.push_back(time(nullptr));

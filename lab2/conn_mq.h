@@ -1,14 +1,15 @@
 #pragma once
 #include <mqueue.h>
 #include <cstddef>
+#include "connection.h"
 
-class ConnMq
+class ConnMq : public Connection
 {
 public:
     ConnMq(int id, bool create);
-    bool Read(void *buf, size_t count);
-    bool Write(const void *buf, size_t count);
-    ~ConnMq();
+    bool Read(void *buf, size_t count) override;
+    bool Write(const void *buf, size_t count) override;
+    ~ConnMq() override;
 
 private:
     int id_;
